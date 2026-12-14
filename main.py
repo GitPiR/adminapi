@@ -17,7 +17,6 @@ from pydantic import BaseModel, Field
 # ---- Configuration : tout vient de l'environnement ----------------------------------
 
 
-
 def variable(nom):
     """Une variable d'environnement obligatoire : l'API refuse de démarrer sans elle."""
     valeur = os.environ.get(nom, "").strip()
@@ -36,6 +35,9 @@ WEBHOOK_SECRET = variable("WEBHOOK_SECRET")
 ETIQUETTE = "adminapi.managed"
 CLUSTER = "docker-local"
 DELAI = 10  # secondes, pour chaque appel sortant
+
+# Redémarrages déclenchés par le webhook depuis le lancement de l'API (exposé par /metrics).
+remediations = 0
 
 # Un identifiant ou un nom Docker : jamais de « / », « ? » ou autre caractère
 # qui changerait l'URL envoyée à l'API Docker.
@@ -121,7 +123,7 @@ class Conteneur(BaseModel):
 
 
 class ConteneurACreer(BaseModel):
-    """Corps de POST /containers : tout ce qui sort de ce cadre est refusé (422)."""
+    """Corps de POST /containers : un nom hors format ou une image hors allowlist donne 422."""
 
     name: str = Field(pattern=r"^[a-z][a-z0-9-]{1,30}$", examples=["web1"])
     image: Literal["nginx:alpine", "redis:alpine", "httpd:alpine"]
@@ -408,10 +410,6 @@ def supprimer(identifiant: str):
     return Response(status_code=204)
 
 
-# Redémarrages déclenchés par le webhook depuis le lancement de l'API (exposé par /metrics).
-remediations = 0
-
-
 @app.post(
     "/webhooks/alerts",
     tags=["webhooks"],
@@ -435,7 +433,6 @@ def recevoir_alerte(alerte: Alerte):
     remediations += 1
     inventorier(conteneur.name, "active")
     return {"container": conteneur.name, "action": "redémarré"}
-
 
 
 @app.get(
