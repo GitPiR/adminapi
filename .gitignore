@@ -1,0 +1,13 @@
+# Secrets : ne jamais versionner
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Systèmes et éditeurs
+.DS_Store
+.vscode/
+.idea/
