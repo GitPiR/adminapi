@@ -27,10 +27,13 @@ def variable(nom):
 
 
 DOCKER_API_URL = variable("DOCKER_API_URL").rstrip("/")
+NETBOX_URL = variable("NETBOX_URL").rstrip("/")
+NETBOX_TOKEN = variable("NETBOX_TOKEN")
 API_TOKEN_ADMIN = variable("API_TOKEN_ADMIN")
 API_TOKEN_READER = variable("API_TOKEN_READER")
 
 ETIQUETTE = "adminapi.managed"
+CLUSTER = "docker-local"
 DELAI = 10  # secondes, pour chaque appel sortant
 
 # Un identifiant ou un nom Docker : jamais de « / », « ? » ou autre caractère
@@ -212,6 +215,74 @@ def supprimer_conteneur(identifiant):
         raise erreur_docker(reponse)
 
 
+# ---- Inventaire NetBox -------------------------------------------------------------
+
+
+def netbox(methode, chemin, **options):
+    """Appelle l'API NetBox. 502 si elle ne répond pas."""
+    entetes = {"Authorization": f"Bearer {NETBOX_TOKEN}", "Accept": "application/json"}
+    try:
+        return requests.request(
+            methode, f"{NETBOX_URL}/api{chemin}", headers=entetes, timeout=DELAI, **options
+        )
+    except requests.RequestException:
+        raise HTTPException(status_code=502, detail="NetBox injoignable")
+
+
+def netbox_ok(reponse, *codes):
+    """Vérifie le code de NetBox, sinon 502."""
+    if reponse.status_code not in codes:
+        raise HTTPException(
+            status_code=502, detail=f"réponse inattendue de NetBox ({reponse.status_code})"
+        )
+    return reponse
+
+
+def chercher_un(chemin, **filtres):
+    """Le premier objet NetBox qui correspond aux filtres, ou None."""
+    resultats = netbox_ok(netbox("GET", chemin, params=filtres), 200).json()["results"]
+    return resultats[0] if resultats else None
+
+
+def id_cluster():
+    """Identifiant du cluster docker-local, créé (avec son type) s'il n'existe pas encore."""
+    cluster = chercher_un("/virtualization/clusters/", name=CLUSTER)
+    if cluster:
+        return cluster["id"]
+    type_cluster = chercher_un("/virtualization/cluster-types/", slug="docker")
+    if not type_cluster:
+        type_cluster = netbox_ok(
+            netbox("POST", "/virtualization/cluster-types/", json={"name": "Docker", "slug": "docker"}),
+            201,
+        ).json()
+    corps = {"name": CLUSTER, "type": type_cluster["id"]}
+    return netbox_ok(netbox("POST", "/virtualization/clusters/", json=corps), 201).json()["id"]
+
+
+def machine_virtuelle(nom, cluster):
+    return chercher_un("/virtualization/virtual-machines/", name=nom, cluster_id=cluster)
+
+
+def inventorier(nom, statut):
+    """Crée la machine virtuelle du conteneur, ou met à jour son statut (active / offline)."""
+    cluster = id_cluster()
+    machine = machine_virtuelle(nom, cluster)
+    if machine is None:
+        corps = {"name": nom, "cluster": cluster, "status": statut}
+        netbox_ok(netbox("POST", "/virtualization/virtual-machines/", json=corps), 201)
+    elif machine["status"]["value"] != statut:
+        chemin = f"/virtualization/virtual-machines/{machine['id']}/"
+        netbox_ok(netbox("PATCH", chemin, json={"status": statut}), 200)
+
+
+def desinventorier(nom):
+    """Supprime la machine virtuelle du conteneur, si elle existe."""
+    machine = machine_virtuelle(nom, id_cluster())
+    if machine:
+        chemin = f"/virtualization/virtual-machines/{machine['id']}/"
+        netbox_ok(netbox("DELETE", chemin), 204, 404)
+
+
 # ---- Routes ------------------------------------------------------------------------
 
 
@@ -254,8 +325,9 @@ def creer(demande: ConteneurACreer):
     identifiant = creer_conteneur(demande.name, demande.image)
     try:
         demarrer_conteneur(identifiant)
+        inventorier(demande.name, "active")
     except HTTPException:
-        supprimer_conteneur(identifiant)  # pas de conteneur à moitié créé
+        supprimer_conteneur(identifiant)  # ni conteneur à moitié créé, ni conteneur hors inventaire
         raise
     return lire_gere(identifiant)
 
@@ -271,6 +343,7 @@ def arreter(identifiant: str):
     conteneur = lire_gere(identifiant)
     if not arreter_conteneur(conteneur.id):
         raise HTTPException(status_code=409, detail="le conteneur est déjà arrêté")
+    inventorier(conteneur.name, "offline")
     return lire_gere(conteneur.id)
 
 
@@ -285,6 +358,7 @@ def demarrer(identifiant: str):
     conteneur = lire_gere(identifiant)
     if not demarrer_conteneur(conteneur.id):
         raise HTTPException(status_code=409, detail="le conteneur tourne déjà")
+    inventorier(conteneur.name, "active")
     return lire_gere(conteneur.id)
 
 
@@ -299,4 +373,5 @@ def demarrer(identifiant: str):
 def supprimer(identifiant: str):
     conteneur = lire_gere(identifiant)
     supprimer_conteneur(conteneur.id)
+    desinventorier(conteneur.name)
     return Response(status_code=204)
