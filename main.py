@@ -3,15 +3,32 @@
 import json
 import os
 import re
+import secrets
 from typing import Literal
 
 import requests
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 # ---- Configuration : tout vient de l'environnement ----------------------------------
 
-DOCKER_API_URL = os.environ["DOCKER_API_URL"].rstrip("/")
+
+
+def variable(nom):
+    """Une variable d'environnement obligatoire : l'API refuse de démarrer sans elle."""
+    valeur = os.environ.get(nom, "").strip()
+    if not valeur:
+        raise RuntimeError(f"variable d'environnement {nom} absente ou vide")
+    return valeur
+
+
+DOCKER_API_URL = variable("DOCKER_API_URL").rstrip("/")
+API_TOKEN_ADMIN = variable("API_TOKEN_ADMIN")
+API_TOKEN_READER = variable("API_TOKEN_READER")
 
 ETIQUETTE = "adminapi.managed"
 DELAI = 10  # secondes, pour chaque appel sortant
@@ -26,6 +43,53 @@ app = FastAPI(
     "et répercute leur état dans NetBox.",
     version="1.0.0",
 )
+
+
+# ---- Authentification --------------------------------------------------------------
+
+# auto_error=False : c'est nous qui répondons 401, quel que soit le défaut de FastAPI.
+porteur = HTTPBearer(auto_error=False, description="Token admin ou lecteur")
+
+
+def role_appelant(identifiants: HTTPAuthorizationCredentials | None = Depends(porteur)):
+    """Renvoie « admin » ou « lecteur » selon le token présenté, sinon 401."""
+    jeton = identifiants.credentials if identifiants else ""
+    # compare_digest : temps de comparaison constant, rien à deviner en chronométrant.
+    if jeton and secrets.compare_digest(jeton.encode(), API_TOKEN_ADMIN.encode()):
+        return "admin"
+    if jeton and secrets.compare_digest(jeton.encode(), API_TOKEN_READER.encode()):
+        return "lecteur"
+    raise HTTPException(
+        status_code=401,
+        detail="token absent ou inconnu",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def exiger_admin(role: str = Depends(role_appelant)):
+    """Les routes d'écriture : 403 pour un token valide qui n'est pas admin."""
+    if role != "admin":
+        raise HTTPException(status_code=403, detail="rôle admin requis")
+
+
+LECTURE = [Depends(role_appelant)]
+ECRITURE = [Depends(exiger_admin)]
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_apres_authentification(requete: Request, erreur: RequestValidationError):
+    """FastAPI lit le corps avant de vérifier le token : un corps illisible donnerait 422
+    à un appelant sans token. Sur les routes protégées, le token est donc contrôlé d'abord."""
+    if requete.url.path.startswith("/containers"):
+        try:
+            role = role_appelant(await porteur(requete))
+            if requete.method != "GET":
+                exiger_admin(role)
+        except HTTPException as refus:
+            return JSONResponse(
+                status_code=refus.status_code, content={"detail": refus.detail}, headers=refus.headers
+            )
+    return await request_validation_exception_handler(requete, erreur)
 
 
 class Conteneur(BaseModel):
@@ -160,6 +224,7 @@ def sante():
     "/containers",
     tags=["conteneurs"],
     summary="Liste les conteneurs gérés",
+    dependencies=LECTURE,
     response_model=list[Conteneur],
 )
 def lister():
@@ -170,6 +235,7 @@ def lister():
     "/containers/{identifiant}",
     tags=["conteneurs"],
     summary="Détail d'un conteneur géré",
+    dependencies=LECTURE,
     response_model=Conteneur,
 )
 def lire(identifiant: str):
@@ -180,6 +246,7 @@ def lire(identifiant: str):
     "/containers",
     tags=["conteneurs"],
     summary="Crée et démarre un conteneur",
+    dependencies=ECRITURE,
     response_model=Conteneur,
     status_code=201,
 )
@@ -197,6 +264,7 @@ def creer(demande: ConteneurACreer):
     "/containers/{identifiant}/stop",
     tags=["conteneurs"],
     summary="Arrête un conteneur",
+    dependencies=ECRITURE,
     response_model=Conteneur,
 )
 def arreter(identifiant: str):
@@ -210,6 +278,7 @@ def arreter(identifiant: str):
     "/containers/{identifiant}/start",
     tags=["conteneurs"],
     summary="Démarre un conteneur arrêté",
+    dependencies=ECRITURE,
     response_model=Conteneur,
 )
 def demarrer(identifiant: str):
@@ -223,6 +292,7 @@ def demarrer(identifiant: str):
     "/containers/{identifiant}",
     tags=["conteneurs"],
     summary="Supprime un conteneur",
+    dependencies=ECRITURE,
     status_code=204,
     response_class=Response,
 )
