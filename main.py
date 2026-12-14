@@ -10,7 +10,7 @@ import requests
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -303,6 +303,13 @@ def desinventorier(nom):
 
 # ---- Routes ------------------------------------------------------------------------
 
+# Codes d'erreur déclarés dans la documentation (/docs, /openapi.json).
+R401 = {401: {"description": "Token absent ou inconnu"}}
+R403 = {403: {"description": "Token valide mais rôle insuffisant"}}
+R404 = {404: {"description": "Conteneur inconnu ou non géré par l'API"}}
+R409 = {409: {"description": "Conflit avec l'état actuel"}}
+R502 = {502: {"description": "Docker ou NetBox injoignable"}}
+
 
 @app.get("/health", tags=["supervision"], summary="Vérifie que l'API répond")
 def sante():
@@ -313,6 +320,7 @@ def sante():
     "/containers",
     tags=["conteneurs"],
     summary="Liste les conteneurs gérés",
+    responses={**R401, **R502},
     dependencies=LECTURE,
     response_model=list[Conteneur],
 )
@@ -324,6 +332,7 @@ def lister():
     "/containers/{identifiant}",
     tags=["conteneurs"],
     summary="Détail d'un conteneur géré",
+    responses={**R401, **R404, **R502},
     dependencies=LECTURE,
     response_model=Conteneur,
 )
@@ -335,6 +344,7 @@ def lire(identifiant: str):
     "/containers",
     tags=["conteneurs"],
     summary="Crée et démarre un conteneur",
+    responses={**R401, **R403, **R409, **R502},
     dependencies=ECRITURE,
     response_model=Conteneur,
     status_code=201,
@@ -354,6 +364,7 @@ def creer(demande: ConteneurACreer):
     "/containers/{identifiant}/stop",
     tags=["conteneurs"],
     summary="Arrête un conteneur",
+    responses={**R401, **R403, **R404, **R409, **R502},
     dependencies=ECRITURE,
     response_model=Conteneur,
 )
@@ -369,6 +380,7 @@ def arreter(identifiant: str):
     "/containers/{identifiant}/start",
     tags=["conteneurs"],
     summary="Démarre un conteneur arrêté",
+    responses={**R401, **R403, **R404, **R409, **R502},
     dependencies=ECRITURE,
     response_model=Conteneur,
 )
@@ -384,6 +396,7 @@ def demarrer(identifiant: str):
     "/containers/{identifiant}",
     tags=["conteneurs"],
     summary="Supprime un conteneur",
+    responses={**R401, **R403, **R404, **R502},
     dependencies=ECRITURE,
     status_code=204,
     response_class=Response,
@@ -403,6 +416,11 @@ remediations = 0
     "/webhooks/alerts",
     tags=["webhooks"],
     summary="Reçoit une alerte et redémarre le conteneur visé",
+    responses={
+        401: {"description": "Secret de webhook absent ou faux"},
+        **R404,
+        **R502,
+    },
     dependencies=[Depends(verifier_secret)],
     status_code=202,
 )
@@ -417,3 +435,31 @@ def recevoir_alerte(alerte: Alerte):
     remediations += 1
     inventorier(conteneur.name, "active")
     return {"container": conteneur.name, "action": "redémarré"}
+
+
+
+@app.get(
+    "/metrics",
+    tags=["supervision"],
+    summary="Métriques au format Prometheus",
+    response_class=PlainTextResponse,
+    responses=R502,
+)
+def metriques():
+    # La gauge est recalculée à chaque appel, à partir de l'état réel dans Docker.
+    # running et exited sont toujours présents, même à 0 ; les autres états s'ils existent.
+    par_etat = {"running": 0, "exited": 0}
+    for conteneur in lister_geres():
+        par_etat[conteneur.state] = par_etat.get(conteneur.state, 0) + 1
+    lignes = [
+        "# HELP adminapi_containers Nombre de conteneurs gérés, par état.",
+        "# TYPE adminapi_containers gauge",
+    ]
+    for etat, nombre in sorted(par_etat.items()):
+        lignes.append(f'adminapi_containers{{state="{etat}"}} {nombre}')
+    lignes += [
+        "# HELP adminapi_remediations_total Redémarrages déclenchés par une alerte.",
+        "# TYPE adminapi_remediations_total counter",
+        f"adminapi_remediations_total {remediations}",
+    ]
+    return "\n".join(lignes) + "\n"
