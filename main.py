@@ -7,7 +7,7 @@ import secrets
 from typing import Literal
 
 import requests
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -31,6 +31,7 @@ NETBOX_URL = variable("NETBOX_URL").rstrip("/")
 NETBOX_TOKEN = variable("NETBOX_TOKEN")
 API_TOKEN_ADMIN = variable("API_TOKEN_ADMIN")
 API_TOKEN_READER = variable("API_TOKEN_READER")
+WEBHOOK_SECRET = variable("WEBHOOK_SECRET")
 
 ETIQUETTE = "adminapi.managed"
 CLUSTER = "docker-local"
@@ -79,20 +80,37 @@ LECTURE = [Depends(role_appelant)]
 ECRITURE = [Depends(exiger_admin)]
 
 
+def verifier_secret(x_webhook_secret: str | None = Header(default=None)):
+    """Le webhook n'accepte que l'émetteur qui connaît le secret partagé, sinon 401."""
+    recu = (x_webhook_secret or "").encode()
+    if not recu or not secrets.compare_digest(recu, WEBHOOK_SECRET.encode()):
+        raise HTTPException(status_code=401, detail="secret de webhook absent ou faux")
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_apres_authentification(requete: Request, erreur: RequestValidationError):
     """FastAPI lit le corps avant de vérifier le token : un corps illisible donnerait 422
-    à un appelant sans token. Sur les routes protégées, le token est donc contrôlé d'abord."""
-    if requete.url.path.startswith("/containers"):
-        try:
+    à un appelant sans token. Sur les routes protégées, le token (ou le secret du webhook)
+    est donc contrôlé d'abord."""
+    try:
+        if requete.url.path.startswith("/containers"):
             role = role_appelant(await porteur(requete))
             if requete.method != "GET":
                 exiger_admin(role)
-        except HTTPException as refus:
-            return JSONResponse(
-                status_code=refus.status_code, content={"detail": refus.detail}, headers=refus.headers
-            )
+        elif requete.url.path == "/webhooks/alerts":
+            verifier_secret(requete.headers.get("x-webhook-secret"))
+    except HTTPException as refus:
+        return JSONResponse(
+            status_code=refus.status_code, content={"detail": refus.detail}, headers=refus.headers
+        )
     return await request_validation_exception_handler(requete, erreur)
+
+
+class Alerte(BaseModel):
+    """Corps de POST /webhooks/alerts : un seul type d'alerte est connu."""
+
+    alert: Literal["container_down"]
+    container: str = Field(pattern=r"^[a-z][a-z0-9-]{1,30}$", examples=["web1"])
 
 
 class Conteneur(BaseModel):
@@ -375,3 +393,27 @@ def supprimer(identifiant: str):
     supprimer_conteneur(conteneur.id)
     desinventorier(conteneur.name)
     return Response(status_code=204)
+
+
+# Redémarrages déclenchés par le webhook depuis le lancement de l'API (exposé par /metrics).
+remediations = 0
+
+
+@app.post(
+    "/webhooks/alerts",
+    tags=["webhooks"],
+    summary="Reçoit une alerte et redémarre le conteneur visé",
+    dependencies=[Depends(verifier_secret)],
+    status_code=202,
+)
+def recevoir_alerte(alerte: Alerte):
+    global remediations
+    conteneur = lire_gere(alerte.container)
+    # Docker résout aussi un début d'identifiant : on s'assure que c'est bien ce nom-là.
+    if conteneur.name != alerte.container:
+        raise HTTPException(status_code=404, detail="conteneur inconnu ou non géré")
+    if conteneur.state == "running" or not demarrer_conteneur(conteneur.id):
+        return {"container": conteneur.name, "action": "aucune, le conteneur tourne déjà"}
+    remediations += 1
+    inventorier(conteneur.name, "active")
+    return {"container": conteneur.name, "action": "redémarré"}
