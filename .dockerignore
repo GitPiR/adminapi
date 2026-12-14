@@ -1,0 +1,8 @@
+# Jamais de secrets ni de fichiers locaux dans l'image
+.env
+.venv/
+venv/
+.git/
+__pycache__/
+*.py[cod]
+.DS_Store
